@@ -67,6 +67,10 @@ class Client:
         self.library = library
         self._bc = BiblioCommonsClient(library_subdomain=library)
         self._authed = False
+        # Kept in memory so an expired gateway session can be re-established
+        # transparently (see _request). Never persisted.
+        self._card: str | None = None
+        self._pin: str | None = None
         # MCP SDK v2 executes synchronous tools concurrently in worker threads.
         # Serialize this client's cookie jar and BiblioCommons session traffic;
         # separate users still run concurrently because each gets a Client.
@@ -104,11 +108,34 @@ class Client:
         with self._lock:
             if self._authed:
                 return
-            try:
-                self._bc.authenticate(username=card, password=pin)
-            except httpx.CookieConflict:
-                self._finish_auth_from_cookie_jar()
+            self._card, self._pin = card, pin
+            self._login()
             self._authed = True
+
+    def _login(self) -> None:
+        assert self._card is not None and self._pin is not None
+        try:
+            self._bc.authenticate(username=self._card, password=self._pin)
+        except httpx.CookieConflict:
+            self._finish_auth_from_cookie_jar()
+
+    def reauthenticate(self) -> None:
+        """Drop the current gateway session and log in again.
+
+        BiblioCommons sessions (``bc_access_token`` / ``session_id``) expire
+        server-side well before our client cache does. Once that happens the
+        gateway answers every account call with ``401 An Authentication object
+        was not found in the SecurityContext`` until a fresh login. Clear the
+        stale cookies + headers first so the new login can't trip on
+        duplicate-domain cookies from the old session.
+        """
+        with self._lock:
+            if not self._authed or self._card is None or self._pin is None:
+                raise NotAuthenticatedError("no stored credentials to re-authenticate")
+            self.http.cookies.clear()
+            for h in ("X-Access-Token", "X-Session-Id"):
+                self.http.headers.pop(h, None)
+            self._login()
 
     def _finish_auth_from_cookie_jar(self) -> None:
         """Finish auth when SSO sets duplicate cookies across domains."""
@@ -143,19 +170,32 @@ class Client:
     def _base(self) -> str:
         return f"{GATEWAY}/v2/libraries/{self.library}"
 
+    def _request(self, method: str, url: str, **kw) -> dict:
+        """Send a gateway request; on 401 with a live login, re-auth and retry once."""
+        with self._lock:
+            r = self._send(method, url, **kw)
+            if r.status_code == 401 and self._authed and self._card is not None:
+                self.reauthenticate()
+                r = self._send(method, url, **kw)
+            return self._unwrap(r)
+
+    def _send(self, method: str, url: str, **kw) -> httpx.Response:
+        # Dispatch via the verb-specific httpx methods so the cookie jar /
+        # header handling (and test doubles that patch `http.get`/`http.post`)
+        # behave exactly as before.
+        if method == "GET":
+            return self.http.get(url, **kw)
+        if method == "POST":
+            return self.http.post(url, **kw)
+        return self.http.request(method, url, **kw)
+
     def _post(self, path: str, body: dict, locale: str = "en-US") -> dict:
         url = f"{self._base()}{path}?locale={locale}"
-        with self._lock:
-            r = self.http.post(url, json=body, headers=self._post_headers())
-            return self._unwrap(r)
+        return self._request("POST", url, json=body, headers=self._post_headers())
 
     def _delete(self, path: str, body: dict, locale: str = "en-US") -> dict:
         url = f"{self._base()}{path}?locale={locale}"
-        with self._lock:
-            r = self.http.request(
-                "DELETE", url, json=body, headers=self._post_headers()
-            )
-            return self._unwrap(r)
+        return self._request("DELETE", url, json=body, headers=self._post_headers())
 
     def _patch(self, path: str, body: dict, locale: str = "en-US") -> dict:
         # PATCH on the checkouts collection does NOT need `errorMessageLocale`
@@ -163,15 +203,11 @@ class Client:
         # gateway accepts without it. Don't add it back "defensively" — BC
         # has rejected unknown fields in the past.
         url = f"{self._base()}{path}?locale={locale}"
-        with self._lock:
-            r = self.http.request("PATCH", url, json=body, headers=self._post_headers())
-            return self._unwrap(r)
+        return self._request("PATCH", url, json=body, headers=self._post_headers())
 
     def _get(self, path: str, params: dict | None = None) -> dict:
         url = f"{self._base()}{path}"
-        with self._lock:
-            r = self.http.get(url, params=params or {})
-            return self._unwrap(r)
+        return self._request("GET", url, params=params or {})
 
     def _post_headers(self) -> dict:
         return {
@@ -351,11 +387,7 @@ class Client:
         # _post/_delete layer for holds; for /checkouts here we
         # deliberately omit it because the captured wire didn't carry it.
         url = f"{self._base()}{path}?locale=en-US"
-        with self._lock:
-            r = self.http.request(
-                "DELETE", url, json=body, headers=self._post_headers()
-            )
-            return self._unwrap(r)
+        return self._request("DELETE", url, json=body, headers=self._post_headers())
 
     def renew_checkouts(self, checkout_ids: list[str]) -> dict:
         """Renew one or more checkouts in a single PATCH.
